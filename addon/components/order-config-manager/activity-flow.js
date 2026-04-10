@@ -125,13 +125,9 @@ export default class OrderConfigManagerActivityFlowComponent extends Component {
      * @memberof OrderConfigManagerActivityFlowComponent
      */
     @action resetConfig() {
-        this.clearGraph({
-            onAfter: () => {
-                this.flow = {};
-                const defaultActivities = this.getDefaultActivities();
-                this.addActivityToGraph(defaultActivities);
-            },
-        });
+        this.clearFlow();
+        const defaultActivities = this.getDefaultActivities();
+        this.addMultipleLinearActivitiesToFlowMap(defaultActivities);
     }
 
     /**
@@ -166,6 +162,7 @@ export default class OrderConfigManagerActivityFlowComponent extends Component {
                 node.remove();
             }
         }
+        this.graph.clear();
         if (typeof options.onAfter === 'function') {
             options.onAfter();
         }
@@ -241,9 +238,7 @@ export default class OrderConfigManagerActivityFlowComponent extends Component {
         const flow = this.serializeFlow();
         this.config.set('flow', flow);
         yield this.config.save().then((config) => {
-            this.config = config;
-            this.initializeActivityFlow();
-            this.listenForElementClicks();
+            this.changeConfig(config);
         });
     }
 
@@ -306,7 +301,10 @@ export default class OrderConfigManagerActivityFlowComponent extends Component {
             deserializedFlow[activity.get('code')] = activity;
         });
 
-        this.addDeserializedActivityToGraph(deserializedFlow.created);
+        this.clearFlow();
+        this.flow = deserializedFlow;
+        this.plotFlowOnGraph();
+
     }
 
     /**
@@ -343,58 +341,6 @@ export default class OrderConfigManagerActivityFlowComponent extends Component {
     }
 
     /**
-     * Adds deserialized activities to the graph.
-     * @param {Object} activity - The activity to add to the graph.
-     */
-    addDeserializedActivityToGraph(activity) {
-        const positionals = this.getActivityPositioning(activity);
-        const parentActivity = this.createActivityNode(activity, positionals);
-        const childActivities = activity.get('activities');
-
-        this.addActivityNodeToGraph(parentActivity);
-        this.addActivityNodeTools(parentActivity, positionals);
-        this.addChildActivities(parentActivity, childActivities);
-        this.repositionAllActivities();
-    }
-
-    /**
-     * Recursively adds child activities to a parent activity on the graph. It creates nodes for each child, adds them to the graph,
-     * and creates links from the parent to each child. It then calls itself to add any children of the current child activities.
-     * Finally, it repositions all child activities to maintain visual consistency.
-     *
-     * @param {Object} parentActivity - The parent activity to which child activities will be added.
-     * @param {Array} [childActivities=[]] - An array of child activity objects to be added. Defaults to an empty array.
-     */
-    addChildActivities(parentActivity, childActivities = []) {
-        if (!isArray(childActivities)) {
-            return;
-        }
-        childActivities.forEach((childActivityObject) => {
-            const childPositionals = this.getActivityPositioning(childActivityObject, parentActivity);
-            const childActivity = this.createActivityNode(childActivityObject, childPositionals);
-            childActivity.set('parentId', parentActivity.get('id'));
-
-            this.addActivityNodeToGraph(childActivity);
-            this.addActivityNodeTools(childActivity, childPositionals);
-            this.addLinkToGraph(parentActivity, childActivity);
-            this.addChildActivities(childActivity, childActivity.get('activities'));
-        });
-        this.repositionActivities(parentActivity);
-    }
-
-    /**
-     * Repositions all activities and their child activities.
-     *
-     * @memberof OrderConfigManagerActivityFlowComponent
-     */
-    repositionAllActivities() {
-        const activities = Object.values(this.flow);
-        activities.forEach((parentActivity) => {
-            this.repositionActivities(parentActivity);
-        });
-    }
-
-    /**
      * Creates and adds a link between a parent activity and a child activity on the graph.
      *
      * @param {Object} parentActivity - The activity object representing the source of the link.
@@ -421,7 +367,7 @@ export default class OrderConfigManagerActivityFlowComponent extends Component {
         const { model } = elementView;
         const activity = this.getActivityById(model.id);
         if (activity) {
-            const parentActivity = this.getActivityById(activity.get('parentId'));
+            const parentActivity = this.getParentActivity(activity);
             this.editActivity(activity, parentActivity);
         }
     }
@@ -434,7 +380,7 @@ export default class OrderConfigManagerActivityFlowComponent extends Component {
         const created = createFlowActivity('created', 'Order Created', 'New order was created.');
         const dispatched = createFlowActivity('dispatched', 'Order Dispatched', 'Order has been dispatched.');
         const started = createFlowActivity('started', 'Order Started', 'Order has been started');
-        return [created, [dispatched, started]];
+        return [created, dispatched, started];
     }
 
     /**
@@ -444,85 +390,15 @@ export default class OrderConfigManagerActivityFlowComponent extends Component {
         const hasFlow = this.config && Object.keys(this.config.flow).length > 0;
         if (hasFlow) {
             this.deserializeFlow(this.config.flow);
+            this.plotFlowOnGraph();
             this.initializeContext();
             return;
         }
 
+        this.clearFlow();
         const defaultActivities = this.getDefaultActivities();
-        this.addActivityToGraph(defaultActivities);
+        this.addMultipleLinearActivitiesToFlowMap(defaultActivities);
         this.initializeContext();
-    }
-
-    /**
-     * Adds multiple activities to the graph when provided as an array.
-     * @param {Array} activities - An array of activities to be added sequentially.
-     */
-    addMultipleLinearActivities(activities = []) {
-        if (!isArray(activities)) {
-            return;
-        }
-
-        let lastActivity = null;
-        activities.forEach((activityObject, index) => {
-            if (index > 0 && lastActivity) {
-                if (isArray(activityObject)) {
-                    let lastChildActivity = null;
-                    return activityObject.forEach((childActivityObject, childIndex) => {
-                        if (childIndex > 0 && lastChildActivity) {
-                            this.addNewLinkedActivity(lastChildActivity, childActivityObject);
-                            return;
-                        }
-                        const firstChildActivity = this.addNewLinkedActivity(lastActivity, childActivityObject);
-                        lastChildActivity = firstChildActivity;
-                    });
-                }
-
-                this.addNewLinkedActivity(lastActivity, activityObject);
-                return;
-            }
-
-            const firstActivity = this.addActivityToGraph(activityObject);
-            lastActivity = firstActivity;
-        });
-        return;
-    }
-
-    /**
-     * Adds a single activity to the graph, optionally using parent activity for positioning.
-     * @param {Object} activity - The activity to add.
-     * @param {Object} [parentActivity] - The parent activity to use for positioning.
-     * @returns {Object} The activity added to the graph.
-     */
-    addActivityToGraph(activity, parentActivity) {
-        if (isArray(activity)) {
-            this.addMultipleLinearActivities(activity);
-            return;
-        }
-
-        const positionals = this.getActivityPositioning(activity, parentActivity);
-        const newActivity = this.createActivityNode(activity, positionals);
-        if (parentActivity) {
-            this.repositionActivities(parentActivity);
-        }
-
-        this.addActivityNodeToGraph(newActivity);
-        this.addActivityNodeTools(newActivity, positionals);
-
-        return activity;
-    }
-
-    /**
-     * Adds an activity node to the JointJS graph.
-     * @param {Object} activity - The activity whose node is to be added.
-     * @returns {Object} The activity added to the graph.
-     */
-    addActivityNodeToGraph(activity) {
-        const activityNode = activity.get('node');
-        if (activityNode) {
-            activityNode.addTo(this.graph);
-        }
-        this.addActivityToFlowMap(activity);
-        return activity;
     }
 
     /**
@@ -535,6 +411,7 @@ export default class OrderConfigManagerActivityFlowComponent extends Component {
             ...this.flow,
             [activity.get('code')]: activity,
         };
+        this.plotFlowOnGraph();
         return this.flow;
     }
 
@@ -547,6 +424,7 @@ export default class OrderConfigManagerActivityFlowComponent extends Component {
         const flowClone = { ...this.flow };
         flowClone[activity.get('code')] = activity;
         this.flow = flowClone;
+        this.plotFlowOnGraph();
         return this.flow;
     }
 
@@ -595,52 +473,6 @@ export default class OrderConfigManagerActivityFlowComponent extends Component {
         activity.set('node', activityNode);
 
         return activity;
-    }
-
-    /**
-     * Determines the positioning for an activity node.
-     * @param {Object} activity - The activity for which to determine positioning.
-     * @param {Object} [parentActivity] - The parent activity, if applicable.
-     * @returns {Object} Positioning information for the activity node.
-     */
-    getActivityPositioning(activity, parentActivity) {
-        const parentActivities = parentActivity ? parentActivity.get('activities') : [];
-        const width = 250;
-        const baseHeight = 90;
-        const lineHeight = 10;
-        const wrappedDetails = joint.util.breakText(activity.get('details'), { width });
-        const numberOfLines = wrappedDetails.split('\n').length;
-        const height = baseHeight + lineHeight * (numberOfLines - 1);
-        let x = 100;
-        if (parentActivity) {
-            const parentActivityX = parentActivity.get('node').position().x;
-            x = parentActivityX + width + 100;
-        }
-        let y = this.paper.options.height / 2 - height / 2;
-        if (parentActivity) {
-            const spacing = 50;
-
-            // If there are already child activities, stack the new one below them
-            if (parentActivities.length > 0) {
-                const lastActivity = parentActivities[parentActivities.length - 1];
-                const lastActivityNode = lastActivity.get('node');
-                // only if last activity has a node if not then its not added or linked yet so skip
-                if (lastActivityNode) {
-                    const lastActivityHeight = lastActivityNode.size().height;
-                    const lastActivityY = lastActivityNode.position().y;
-
-                    // Calculate new y position
-                    y = lastActivityY + lastActivityHeight + spacing;
-                }
-            }
-        }
-
-        return {
-            width,
-            height,
-            x,
-            y,
-        };
     }
 
     /**
@@ -756,48 +588,7 @@ export default class OrderConfigManagerActivityFlowComponent extends Component {
         const deletedActivityId = elementView.model.id;
         const deletedActivity = this.getActivityById(deletedActivityId);
         if (deletedActivity) {
-            this.removeActivityFromFlow(deletedActivity);
-            const parentActivity = this.getActivityById(deletedActivity.get('parentId'));
-            if (parentActivity) {
-                this.removeActivityFromParentById(parentActivity, deletedActivityId);
-                this.repositionActivities(parentActivity);
-            }
-        }
-    }
-
-    /**
-     * Repositions all child activities in relation to the parent activity to maintain a consistent layout.
-     *
-     * @param {Object} parentActivity - The parent activity whose children will be repositioned.
-     */
-    repositionActivities(parentActivity) {
-        const activities = parentActivity.get('activities').filter((activity) => activity.get('node'));
-        if (activities.length === 0) {
-            return;
-        }
-
-        const spacingY = 50; // Vertical spacing between activities
-        const parentY = parentActivity.get('node').position().y;
-        const parentHeight = parentActivity.get('node').size().height;
-
-        // Calculate the total height of all activities including spacing
-        const totalActivitiesHeight = activities.reduce((total, activity) => {
-            return total + activity.get('node').size().height + spacingY;
-        }, -spacingY); // Subtract one spacing to account for the first activity not needing a top margin
-
-        // The starting y position centers the block of activities around the parent's y position
-        let startY = parentY + parentHeight / 2 - totalActivitiesHeight / 2;
-
-        activities.forEach((activity, index) => {
-            const activityHeight = activity.get('node').size().height;
-            const yPos = startY + (activityHeight + spacingY) * index;
-            activity.get('node').position(activity.get('node').position().x, yPos);
-        });
-
-        // If there is only one activity, it should be aligned with the parent's y position
-        if (activities.length === 1) {
-            const singleActivity = activities[0];
-            singleActivity.get('node').position(singleActivity.get('node').position().x, parentY + parentHeight / 2 - singleActivity.get('node').size().height / 2);
+            this.removeActivityTreeFromFlowMap(deletedActivity);
         }
     }
 
@@ -816,29 +607,6 @@ export default class OrderConfigManagerActivityFlowComponent extends Component {
         return activities.find((activity) => {
             return activity.get('id') === id;
         });
-    }
-
-    /**
-     * Removes an activity from its parent's list of activities by ID.
-     *
-     * @param {Object} parentActivity - The parent activity object.
-     * @param {string} id - The unique identifier of the child activity to be removed.
-     */
-    removeActivityFromParentById(parentActivity, id) {
-        const activities = parentActivity.get('activities');
-        const filteredActivities = activities.filter((activity) => activity.get('id') !== id);
-        parentActivity.set('activities', filteredActivities);
-    }
-
-    /**
-     * Removes an activity from the current flow.
-     *
-     * @param {Object} activity - The activity object to be removed from the flow.
-     */
-    removeActivityFromFlow(activity) {
-        const flowClone = { ...this.flow };
-        delete flowClone[activity.get('code')];
-        this.flow = flowClone;
     }
 
     /**
@@ -862,25 +630,22 @@ export default class OrderConfigManagerActivityFlowComponent extends Component {
         // if immutable do nothing
         if (this.immutableActivities.includes(activity.get('code'))) return;
 
-        contextComponentCallback(this, 'onContextChanged', this._createContextualActivity(activity));
+        const contextualActivity = this._createContextualActivity(activity);
+        contextComponentCallback(this, 'onContextChanged', contextualActivity);
         this.resourceContextPanel.open({
             content: 'activity/form',
             title: this.intl.t('common.create-new-resource', { resource: lowercase(this.intl.t('resource.activity')) }),
             panelContentClass: 'py-2 px-4',
-            resource: activity,
+            resource: contextualActivity,
             pojoResource: true,
             saveTask: inlineTask(() => {
-                // Check if the activity exists and if it's not the same instance being updated
-                const existingActivity = this.flow[activity.get('code')];
-                if (existingActivity && existingActivity !== activity) {
+                const existingActivity = this.flow[contextualActivity.get('code')];
+                if (existingActivity && existingActivity.get('internalId') !== contextualActivity.get('srcInternalId')) {
                     return this.notifications.warning(this.intl.t('order-config-manager.activity-flow.edit-activity-unique-code-warning'));
                 }
 
                 contextComponentCallback(this, 'onContextChanged', null);
-                this.updateActivityInFlowMap(activity);
-                if (targetActivity) {
-                    this.addNewLinkedActivity(targetActivity, activity);
-                }
+                this.addOrUpdateActivity(activity, contextualActivity, targetActivity);
                 this.resourceContextPanel.closeAll();
             }),
             onClose: () => {
@@ -903,51 +668,266 @@ export default class OrderConfigManagerActivityFlowComponent extends Component {
     _createContextualActivity(activity) {
         const contextualActivity = ObjectProxy.create({ content: { ...activity.get('content') } });
         // set persited id to id
-        contextualActivity.set('id', activity.get('internalId'));
+        contextualActivity.set('srcInternalId', activity.get('internalId'));
         return contextualActivity;
     }
 
     /**
-     * Adds a new linked activity to the target activity and updates the graph accordingly.
+     * Find parent activity for given
      *
-     * @param {Object} targetActivity - The activity to which the new activity will be linked.
-     * @param {Object} activity - The new activity object to be added.
-     * @returns {Object} - The newly linked activity object.
+     * @param {ObjectProxy} activity - The activity object whose parent needs to be found.
+     * @returns {ObjectProxy} The parent activity in the flow.
      */
-    addNewLinkedActivity(targetActivity, activity) {
-        // Add the new activity at the top of the stack
-        const newActivity = this.addActivityToGraph(activity, targetActivity);
-        newActivity.set('parentId', targetActivity.get('id'));
 
-        // Check if target activity has this activity if not add it
-        if (!this.parentHasActivity(targetActivity, newActivity)) {
-            targetActivity.get('activities').unshiftObject(newActivity);
-        }
-
-        // Update positions to stack activities vertically with spacing
-        this.repositionActivities(targetActivity);
-
-        // Link the new activity
-        const link = new joint.shapes.standard.Link({
-            source: { id: targetActivity.get('id') },
-            target: { id: newActivity.get('id') },
-        });
-        link.addTo(this.graph);
-
-        return newActivity;
+    getParentActivity(activity) {
+        const code = activity.get('code');
+        const activities = Object.values(this.flow);
+        return activities.find((value) => value.get('activities').includes(code));
     }
 
     /**
-     * Checks if a parent activity already contains a specific child activity.
-     *
-     * @param {Object} parentActivity - The parent activity object.
-     * @param {Object} childActivity - The child activity object to check for.
-     * @returns {boolean} - True if the parent has the child activity, false otherwise.
+     * Update activity or add if new
+     * @param {ObjectProxy} oldActivity - Activity to change or add
+     * @param {ObjectProxy} editedActivity - Cloned activity with changes
+     * @param {ObjectProxy} parentActivity - Parent activity if provided
      */
-    parentHasActivity(parentActivity, childActivity) {
-        const activities = parentActivity.get('activities');
-        return activities.find((activity) => {
-            return childActivity.get('id') === activity.get('id');
+    addOrUpdateActivity(oldActivity, editedActivity, parentActivity) {
+        // Check if it is new activity to add
+        const edit = Object.values(this.flow).some((value) => value.get('internalId') == oldActivity.get('internalId'))
+        if (edit) {
+            // Edit activity
+            const oldCode = oldActivity.get('code');
+            const newCode = editedActivity.get('code');
+            if (newCode != oldCode) {
+                const activityNode = oldActivity.get('node');
+                if (activityNode){
+                    activityNode.remove();
+                }
+                delete this.flow[oldCode];
+            }
+            if (parentActivity) {
+                const idx = parentActivity.get('activities').indexOf(oldCode);
+                parentActivity.get('activities')[idx] = newCode;
+            }
+            this.updateActivityInFlowMap(editedActivity);
+
+        } else {
+            // Add new activity
+            if (parentActivity) {
+                parentActivity.get('activities').push(editedActivity.get('code'));
+                this.addActivityToFlowMap(editedActivity);
+            }
+        }
+    }
+
+    /**
+     * Clears flow but before removes nodes from activities in flow
+     */
+    clearFlow() {
+        const activityCodes = Object.keys(this.flow);
+        activityCodes.forEach((code) => {
+            let activityNode = this.flow[code].get('node');
+            if (activityNode) {
+                activityNode.remove();
+            }
+        });
+        this.clearGraph();
+        this.flow = {};
+    }
+
+    /**
+     * Determines the positioning for an activity node.
+     * @param {Object} activity - The activity for which to determine positioning.
+     * @param {Object} [parentActivity] - The parent activity, if applicable.
+     * @returns {Object} Positioning information for the activity node.
+     */
+    getActivityPositioning(activity, parentActivity) {
+        let parentActivitiesCodes = parentActivity ? parentActivity.get('activities') : [];
+        parentActivitiesCodes = parentActivitiesCodes.filter((x) => this.flow[x].get('node'));
+        const width = 250;
+        const baseHeight = 90;
+        const lineHeight = 10;
+        const wrappedDetails = joint.util.breakText(activity.get('details'), { width });
+        const numberOfLines = wrappedDetails.split('\n').length;
+        const height = baseHeight + lineHeight * (numberOfLines - 1);
+        let x = 100;
+        let y = 100;
+        if (parentActivity) {
+            const parentActivityX = parentActivity.get('node').position().x;
+            const parentActivityY = parentActivity.get('node').position().y;
+            x = parentActivityX + width + 100;
+            y = parentActivityY;
+        }
+        if (parentActivity) {
+            const spacing = 50;
+            // If there are already child activities, stack the new one below them
+            if (parentActivitiesCodes.length > 0) {
+                const lastActivityCode = parentActivitiesCodes[parentActivitiesCodes.length - 1];
+                const lastActivityNode = this.flow[lastActivityCode].get('node');
+                const lastActivityHeight = lastActivityNode.size().height;
+                const lastActivityY = lastActivityNode.position().y;
+                // Calculate new y position
+                y = lastActivityY + lastActivityHeight + spacing;
+            }
+        }
+
+        return {
+            width,
+            height,
+            x,
+            y,
+        };
+    }
+
+    /**
+     * Recursively adds child activities to a parent activity on the graph. It creates nodes for each child, adds them to the graph,
+     * and creates links from the parent to each child. It then calls itself to add any children of the current child activities.
+     * Finally, it repositions all child activities to maintain visual consistency.
+     *
+     * @param {Object} parentActivity - The parent activity to which child activities will be added.
+     * @param {Array} [childActivitiesCodes=[]] - An array of child activity codes to be added. Defaults to an empty array.
+     */
+    addChildActivitiesToGraphByCodes(parentActivity, childActivitiesCodes = []) {
+        if (!isArray(childActivitiesCodes)) {
+            return;
+        }
+        childActivitiesCodes.forEach((childActivityCode, index) => {
+            let childActivityObject = this.flow[childActivityCode];
+            let childPositionals = this.getActivityPositioning(childActivityObject, parentActivity);
+            let childActivity = this.createActivityNode(childActivityObject, childPositionals);
+            childActivity.set('parentId', parentActivity.get('id'));
+            childActivity.get('node').addTo(this.graph);
+            this.addActivityNodeTools(childActivity, childPositionals);
+            this.addLinkToGraph(parentActivity, childActivity);
+            this.addChildActivitiesToGraphByCodes(childActivity, childActivity.get('activities'));
+        });
+    }
+
+    /**
+     * Adds multiple activities to the flow when provided as an array.
+     * @param {Array} activities - An array of activities to be added sequentially.
+     */
+    addMultipleLinearActivitiesToFlowMap(activities = [], parentActivity = null) {
+        if (!isArray(activities)) {
+            return;
+        }
+
+        let lastActivity = parentActivity;
+        activities.forEach((activityObject, index) => {
+            
+            if (lastActivity) {
+                lastActivity.get('activities').push(activityObject.get('code'));
+            }
+            this.addActivityToFlowMap(activityObject);
+            lastActivity = activityObject;
+        });
+        return;
+    }
+
+    /**
+     * Plots flow on the graph.
+     */
+    plotFlowOnGraph() {
+        this.clearGraph();
+        const activity = this.flow['created'];
+        if (!activity) return;
+        const positionals = this.getActivityPositioning(activity);
+        const parentActivity = this.createActivityNode(activity, positionals);
+        parentActivity.get('node').addTo(this.graph);
+        this.addActivityNodeTools(parentActivity, positionals);
+        const childActivitiesCodes = parentActivity.get('activities');
+        this.addChildActivitiesToGraphByCodes(parentActivity, childActivitiesCodes);
+        this.repositionAllActivities();
+    }
+
+    /**
+     * Remove an existing activity from the flow map.
+     * @param {Object} activity - The activity to remove from the flow map.
+     * @returns {Object} The updated flow map.
+     */
+    removeActivityTreeFromFlowMap(activity) {
+        activity.get('activities').forEach((childActivityCode, index) => {
+            this.removeActivityTreeFromFlowMap(this.flow[childActivityCode]);
+        });
+        const activityNode = activity.get('node');
+        if (activityNode){
+            activityNode.remove();
+        }
+        const parentActivity = Object.values(this.flow).find((objectValue) => {
+            return objectValue.get('activities').includes(activity.get('code'));
+        });
+        if (parentActivity) {
+            parentActivity.set('activities', parentActivity.get('activities').filter((value) => value != activity.get('code')));
+        }
+        delete this.flow[activity.get('code')];
+        this.plotFlowOnGraph();
+        return this.flow;
+    }
+
+    /**
+     * Compute per activity slot count for plotting
+     */
+    computeNodeHeights() {
+        const keys = Object.keys(this.flow);
+        const heights = keys.reduce((o, key) => Object.assign(o, {[key]: 0}), {});
+        const leafs = keys.filter((key) => this.flow[key].get('activities').length == 0);
+        const parents = {};
+        keys.forEach((key) => {
+            this.flow[key].get('activities').forEach((value) => Object.assign(parents, {[value]: key}));
+        });
+
+        function updateHeight(key, height) {
+            heights[key] += height;
+            const parentKey = parents[key];
+            if (parentKey) {
+                updateHeight(parentKey, height);
+            }
+        }
+        leafs.forEach((key) => {
+            const height = this.flow[key].get('node').size().height;
+            updateHeight(key, height);
+        });
+        keys.forEach((key) => {
+            const nodeHeight = this.flow[key].get('node').size().height;
+            heights[key] = Math.max(heights[key], nodeHeight);
+        });
+        return heights;
+    }
+
+    /**
+     * Repositions all activities and their child activities.
+     *
+     * @memberof OrderConfigManagerActivityFlowComponent
+     */
+    repositionAllActivities() {
+        const heights = this.computeNodeHeights();
+        const parentActivity = this.flow['created'];
+        if (parentActivity) {
+            this.repositionChildActivities(parentActivity, heights);
+        }
+    }
+
+    /**
+     * Repositions all child activities in relation to the parent activity to maintain a consistent layout.
+     *
+     * @param {Object} parentActivity - The parent activity whose children will be repositioned.
+     */
+    repositionChildActivities(parentActivity, heights) {
+        const activities = parentActivity.get('activities').map((code) => this.flow[code]).filter(Boolean);
+        if (activities.length === 0) {
+            return;
+        }
+        const spacingY = 50; // Vertical spacing between activities
+        const parentY = parentActivity.get('node').position().y;
+        const spacingX = 100; // Horizontal spacing between activities
+        const parentX = parentActivity.get('node').position().x;
+        const parentWidth = parentActivity.get('node').size().width;
+        const childrenX = parentX + parentWidth + spacingX;
+        let childrenY = parentY;
+        activities.forEach((activity) => {
+            activity.get('node').position(childrenX, childrenY);
+            childrenY += heights[activity.get('code')] + spacingY;
+            this.repositionChildActivities(activity, heights);
         });
     }
 }
